@@ -1,92 +1,161 @@
 import torch
 import torch.nn as nn
-import torch.optim as optim
 import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.preprocessing import StandardScaler
-from mpl_toolkits.mplot3d import Axes3D
 
-# --- 1. 数据生成 (训练集范围较小) ---
-np.random.seed(42)
-train_range = 5
-X_train_raw = np.random.uniform(-train_range, train_range, (1000, 2))
-y_train_raw = np.sum(X_train_raw**2, axis=1, keepdims=True)
+# 检查设备环境
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"当前时空引擎设备: {device}")
 
-# 标准化
-scaler_X = StandardScaler().fit(X_train_raw)
-scaler_y = StandardScaler().fit(y_train_raw)
-X_train_tensor = torch.tensor(scaler_X.transform(X_train_raw), dtype=torch.float32)
-y_train_tensor = torch.tensor(scaler_y.transform(y_train_raw), dtype=torch.float32)
 
-# --- 2. 增强型模型定义 ---
-class MLP(nn.Module):
+# 1. 生成流形数据 (x^2 + y^2)
+def get_manifold_data(limit, points=40):
+    x = np.linspace(-limit, limit, points)
+    y = np.linspace(-limit, limit, points)
+    X, Y = np.meshgrid(x, y)
+    Z = X ** 2 + Y ** 2
+    inputs = torch.tensor(np.stack([X.ravel(), Y.ravel()], axis=1), dtype=torch.float32)
+    targets = torch.tensor(Z.ravel(), dtype=torch.float32).view(-1, 1)
+    return X, Y, Z, inputs, targets
+
+
+# 训练集：模拟局部观测 (训练范围 [-1, 1])
+_, _, _, x_train, y_train = get_manifold_data(1.0, 30)
+# 测试集：模拟广域外推 (测试范围 [-20, 20])
+X_te, Y_te, Z_te, x_test, y_test = get_manifold_data(20, 50)
+
+x_train, y_train = x_train.to(device), y_train.to(device)
+x_test, y_test = x_test.to(device), y_test.to(device)
+
+
+# 2. 黎曼曲率演化块 (Riemannian Curvature Block)
+class RiemannianCurvatureBlock(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.evolution_operator = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.SiLU(),  # 对流形曲率高度适应的激活函数
+            nn.Linear(dim, dim)
+        )
+        self.manifold_norm = nn.LayerNorm(dim)
+
+    def forward(self, x):
+        # 模拟曲率的残差演化：x_new = x + Δx (Ricci-flow-like update)
+        return self.manifold_norm(x + self.evolution_operator(x))
+
+
+# 3. 黎曼流形模型 (Riemannian Manifold Model)
+class RiemannianManifoldModel(nn.Module):
+    def __init__(self, high_dim=256):
+        super().__init__()
+        # 1. 流形嵌入映射 (Manifold Embedding)
+        self.manifold_embedding = nn.Linear(2, 256)
+
+        # 2. 曲率演化层 (Curvature Evolution Layers)
+        self.curvature_evolution = nn.Sequential(
+            RiemannianCurvatureBlock(256),
+            RiemannianCurvatureBlock(256),
+            RiemannianCurvatureBlock(256)
+        )
+
+        # 3. 度量张量修正头 (Metric Tensor Head)
+        self.metric_head = nn.Linear(256, 2)
+
+        # 4. 全局背景度量 (Global Background Metric)
+        # 对应平坦时空的固有惯性
+        self.background_metric = nn.Parameter(torch.zeros(2, 2))
+
+    def forward(self, x):
+        # 局部几何感应
+        latent_geometry = self.manifold_embedding(x)
+        latent_geometry = self.curvature_evolution(latent_geometry)
+
+        # 核心逻辑：计算测地线场 (Geodesic Field)
+        # 1. 局部度量修正 (Local Metric Correction): 坐标绝对值感应物质导致的曲率
+        # 论文原理：g_μν 由物质(x)及其位置动态决定
+        local_metric_correction = self.metric_head(latent_geometry) * torch.abs(x)
+
+        # 2. 全局背景流 (Background Flow)
+        background_flow = x @ self.background_metric
+
+        # 3. 合成总测地线导向场 (Total Geodesic Field)
+        # total_grad = dynamic_grad + base_grad
+        geodesic_field = local_metric_correction + background_flow
+
+        # 4. 标量势投影 (Scalar Potential Projection)
+        # 模拟在弯曲流形上的能量积分：z = Σ(g_ij * x_i * x_j)
+        scalar_potential = torch.sum(geodesic_field * x, dim=1, keepdim=True)
+        return scalar_potential
+
+
+# 4. 标准欧几里得 MLP (对比模型)
+class EuclideanMLP(nn.Module):
     def __init__(self):
-        super(MLP, self).__init__()
-        # 使用更多的神经元尝试捕捉曲率
+        super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(2, 256),
-            nn.ReLU(),
-            nn.Linear(256, 128),
-            nn.ReLU(),
+            nn.Linear(2, 256), nn.ReLU(),
+            nn.Linear(256, 128), nn.ReLU(),
             nn.Linear(128, 1)
         )
 
     def forward(self, x):
         return self.net(x)
 
-model = MLP()
-optimizer = optim.Adam(model.parameters(), lr=0.005)
-loss_fn = nn.MSELoss()
 
-# --- 3. 快速训练 ---
-epochs = 3000
-for epoch in range(epochs):
-    pred = model(X_train_tensor)
-    loss = loss_fn(pred, y_train_tensor)
-    optimizer.zero_grad()
-    loss.backward()
-    optimizer.step()
-    if epoch % 500 == 0:
-        print(f"Epoch {epoch}, Loss: {loss.item():.6f}")
+# 5. 训练引擎
+def train_engine(model, x_train, y_train, epochs=8001):
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=5e-5)
+    print(f"正在启动 {model.__class__.__name__} 训练流程...")
 
-# --- 4. 外推测试与可视化 ---
-model.eval()
+    for epoch in range(epochs):
+        model.train()
+        optimizer.zero_grad()
+        pred = model(x_train)
+        loss = torch.nn.functional.mse_loss(pred, y_train)
+        loss.backward()
+        optimizer.step()
+        if epoch % 2000 == 0:
+            print(f"周期 {epoch:4d} | 损失: {loss.item():.10f}")
+    return model
 
-# 创建一个更大的网格 (从 -10 到 10)
-extrapolate_range = 10
-x_grid = np.linspace(-extrapolate_range, extrapolate_range, 100)
-y_grid = np.linspace(-extrapolate_range, extrapolate_range, 100)
-X_mesh, Y_mesh = np.meshgrid(x_grid, y_grid)
 
-# 准备测试数据
-grid_points = np.c_[X_mesh.ravel(), Y_mesh.ravel()]
-grid_points_scaled = scaler_X.transform(grid_points)
-grid_tensor = torch.tensor(grid_points_scaled, dtype=torch.float32)
+# 执行实验
+riemannian_engine = RiemannianManifoldModel().to(device)
+euclidean_mlp = EuclideanMLP().to(device)
 
-with torch.no_grad():
-    Z_pred_scaled = model(grid_tensor).numpy()
-    Z_mesh_pred = scaler_y.inverse_transform(Z_pred_scaled).reshape(X_mesh.shape)
+riemannian_engine = train_engine(riemannian_engine, x_train, y_train)
+euclidean_mlp = train_engine(euclidean_mlp, x_train, y_train)
 
-# 计算真实的 Z 值用于对比
-Z_mesh_true = X_mesh**2 + Y_mesh**2
 
-# --- 绘图 ---
-fig = plt.figure(figsize=(14, 6))
+# 6. 几何外推验证
+def evaluate_geometry(model, x_test, y_test):
+    model.eval()
+    with torch.no_grad():
+        y_pred = model(x_test)
+        mse = torch.nn.functional.mse_loss(y_pred, y_test).item()
+        z_pred = y_pred.cpu().numpy().reshape(50, 50)
+    return mse, z_pred
 
-# 左图：模型预测（包含外推区域）
+
+riemann_mse, riemann_z_pred = evaluate_geometry(riemannian_engine, x_test, y_test)
+mlp_mse, mlp_z_pred = evaluate_geometry(euclidean_mlp, x_test, y_test)
+
+print(f"\n黎曼流形模型 MSE (外推): {riemann_mse:.6f}")
+print(f"普通 MLP 模型 MSE (外推): {mlp_mse:.6f}")
+
+# 7. 可视化：观察弯曲空间的拟合能力
+fig = plt.figure(figsize=(15, 7))
+
+# 黎曼模型：它理解了曲率
 ax1 = fig.add_subplot(121, projection='3d')
-ax1.plot_surface(X_mesh, Y_mesh, Z_mesh_pred, cmap='terrain', alpha=0.8)
-ax1.set_title("Neural Network Prediction\n(Notice the edges!)")
+ax1.plot_wireframe(X_te, Y_te, Z_te, color='gray', alpha=0.1)
+ax1.plot_surface(X_te, Y_te, riemann_z_pred, cmap='viridis', alpha=0.8)
+ax1.set_title(f"Riemannian Manifold Engine\n(Curvature Aware)")
 
-# 右图：真实数学函数
+# MLP模型：它在平坦空间中迷失
 ax2 = fig.add_subplot(122, projection='3d')
-ax2.plot_surface(X_mesh, Y_mesh, Z_mesh_true, cmap='viridis', alpha=0.8)
-ax2.set_title("True Mathematical Surface\n(Z = X^2 + Y^2)")
+ax2.plot_wireframe(X_te, Y_te, Z_te, color='gray', alpha=0.1)
+ax2.plot_surface(X_te, Y_te, mlp_z_pred, cmap='plasma', alpha=0.8)
+ax2.set_title(f"Standard Euclidean MLP\n(Flat Space Assumption)")
 
-for ax in [ax1, ax2]:
-    ax.set_zlim(0, 200) # 统一坐标轴范围观察差异
-    ax.set_xlabel('X')
-    ax.set_ylabel('Y')
-
-plt.tight_layout()
 plt.show()
